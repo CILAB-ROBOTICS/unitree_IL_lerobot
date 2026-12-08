@@ -71,6 +71,13 @@ class TrainPipelineConfig(HubMixin):
     # Dataset features (key prefixes) NOT given to the policy, e.g. ["observation.tactiles"] to train
     # without tactile on a dataset that has it. CLI: --exclude_input_features='["observation.tactiles"]'
     exclude_input_features: list[str] = field(default_factory=list)
+    # Keep the ImageNet-pretrained camera backbone (ResNet) fixed. Fine-tuning it with its frozen BatchNorm
+    # statistics made layer3/4 activations blow up (~4000x) and the ACT policy collapse to a constant output.
+    # The tactile CNN (model.tactile_backbone) is still trained.
+    freeze_vision_backbone: bool = False
+    # Shuffle training frames (upstream lerobot does). With False, every batch holds consecutive frames of one
+    # episode and ACT collapsed to an input-independent constant output.
+    shuffle_train: bool = False
 
     def __post_init__(self):
         self.checkpoint_path = None

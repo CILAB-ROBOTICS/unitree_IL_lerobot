@@ -111,6 +111,10 @@ def train(cfg: TrainPipelineConfig):
         ds_meta=dataset.meta,
         exclude_features=cfg.exclude_input_features,
     )
+    if cfg.freeze_vision_backbone and getattr(getattr(policy, "model", None), "backbone", None) is not None:
+        for p in policy.model.backbone.parameters():
+            p.requires_grad_(False)
+        logging.info("Froze camera backbone (model.backbone); it is excluded from the optimizer.")
 
     logging.info("Creating optimizer and scheduler")
     optimizer, lr_scheduler = make_optimizer_and_scheduler(cfg, policy)
@@ -140,7 +144,7 @@ def train(cfg: TrainPipelineConfig):
         dataset.episode_data_index,
         episode_indices_to_use=train_eps,
         drop_n_last_frames=1,
-        shuffle=False,
+        shuffle=cfg.shuffle_train,
     )
 
     train_dataloader = torch.utils.data.DataLoader(
