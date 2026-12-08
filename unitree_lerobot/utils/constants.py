@@ -301,10 +301,47 @@ G1_INSPIRE_CONFIG = TactileRobotConfig(
 )
 
 
+# Custom 32x32 tactile boards (HDR_TAC_DATASET): patch -> (row0, row1, col0, col1), python-slice ends.
+# Same layout on both boards; source of truth is tactile_sensor/board_code/patch_map.py.
+# Only board 1 is used: board 2 (custom_tactile_2) showed no contact signal in HDR_TAC_DATASET.
+CUSTOM_TACTILE_SENSORS = ["custom_tactile_1"]  # all boards: ["custom_tactile_1", "custom_tactile_2"]
+CUSTOM_TACTILE_BOARD_SHAPE = (32, 32)
+CUSTOM_TACTILE_PATCHES = OrderedDict({
+    "A_thick": (0, 5, 0, 5),  # 5*5
+    "A_medium": (5, 10, 5, 10),  # 5*5
+    "A_thin": (10, 15, 10, 15),  # 5*5
+    "B_thick": (15, 20, 15, 17),  # 5*2
+    "B_medium": (20, 25, 17, 19),  # 5*2
+    "B_thin": (25, 30, 19, 21),  # 5*2
+})
+
+G1_INSPIRE_HDRTAC_CONFIG = TactileRobotConfig(
+    motors=G1_INSPIRE_CONFIG.motors,
+    cameras=[
+        "cam_left_high", "cam_third"
+    ],
+    # Tactile names match the LeRobot feature keys: observation.tactiles.<sensor>.<patch>
+    tactiles=[f"{s}.{p}" for s in CUSTOM_TACTILE_SENSORS for p in CUSTOM_TACTILE_PATCHES],
+    tactile_to_image_shape=OrderedDict({
+        f"{s}.{p}": (3, r1 - r0, c1 - c0)
+        for s in CUSTOM_TACTILE_SENSORS for p, (r0, r1, c0, c1) in CUSTOM_TACTILE_PATCHES.items()
+    }),
+    # Row-major indices into the flattened 32*32 board, i.e. board.reshape(-1)[indices]
+    tactile_to_state_indices=OrderedDict({
+        f"{s}.{p}": [r * CUSTOM_TACTILE_BOARD_SHAPE[1] + c for r in range(r0, r1) for c in range(c0, c1)]
+        for s in CUSTOM_TACTILE_SENSORS for p, (r0, r1, c0, c1) in CUSTOM_TACTILE_PATCHES.items()
+    }),
+    camera_to_image_key={'color_0': 'cam_left_high', 'color_4': 'cam_third'},
+    json_state_data_name=['left_arm', 'right_arm', 'left_ee', 'right_ee'],
+    json_action_data_name=['left_arm', 'right_arm', 'left_ee', 'right_ee'],
+)
+
+
 ROBOT_CONFIGS = {
     "Unitree_Z1_Single": Z1_SINGLE_CONFIG,
     "Unitree_Z1_Dual": Z1_CONFIG,
     "Unitree_G1_Gripper": G1_GRIPPER_CONFIG,
     "Unitree_G1_Dex3": G1_DEX3_CONFIG,
     "Unitree_G1_Inspire": G1_INSPIRE_CONFIG,
+    "Unitree_G1_Inspire_HDRTac": G1_INSPIRE_HDRTAC_CONFIG,
 }

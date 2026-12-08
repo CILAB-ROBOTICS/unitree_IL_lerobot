@@ -68,6 +68,10 @@ class TrainPipelineConfig(HubMixin):
     tactile_ckpt: str | None = None
     vision_ckpt: str | None = None
 
+    # Dataset features (key prefixes) NOT given to the policy, e.g. ["observation.tactiles"] to train
+    # without tactile on a dataset that has it. CLI: --exclude_input_features='["observation.tactiles"]'
+    exclude_input_features: list[str] = field(default_factory=list)
+
     def __post_init__(self):
         self.checkpoint_path = None
 

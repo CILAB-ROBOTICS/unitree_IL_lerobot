@@ -109,6 +109,7 @@ def train(cfg: TrainPipelineConfig):
     policy = make_policy(
         cfg=cfg.policy,
         ds_meta=dataset.meta,
+        exclude_features=cfg.exclude_input_features,
     )
 
     logging.info("Creating optimizer and scheduler")

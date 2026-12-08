@@ -84,6 +84,7 @@ def make_policy(
     cfg: PreTrainedConfig,
     ds_meta: LeRobotDatasetMetadata | None = None,
     env_cfg: EnvConfig | None = None,
+    exclude_features: list[str] | None = None,
 ) -> PreTrainedPolicy:
     """Make an instance of a policy class.
 
@@ -138,6 +139,10 @@ def make_policy(
 
     cfg.output_features = {key: ft for key, ft in features.items() if ft.type is FeatureType.ACTION}
     cfg.input_features = {key: ft for key, ft in features.items() if key not in cfg.output_features}
+    if exclude_features:  # drop inputs whose key starts with any given prefix
+        cfg.input_features = {k: ft for k, ft in cfg.input_features.items()
+                              if not any(k.startswith(p) for p in exclude_features)}
+        logging.info(f"Excluded input features {exclude_features}; inputs: {list(cfg.input_features)}")
     kwargs["config"] = cfg
 
     if cfg.pretrained_path:
