@@ -13,7 +13,7 @@ from unitree_sdk2py.idl.default import unitree_go_msg_dds__LowCmd_
 
 import logging_mp
 
-logger_mp = logging_mp.getLogger(__name__)
+logger_mp = (getattr(logging_mp, "get_logger", None) or logging_mp.getLogger)(__name__)  # logging_mp >=0.1.6 renamed getLogger
 
 kTopicLowCommand_Debug = "rt/lowcmd"
 kTopicLowCommand_Motion = "rt/arm_sdk"
