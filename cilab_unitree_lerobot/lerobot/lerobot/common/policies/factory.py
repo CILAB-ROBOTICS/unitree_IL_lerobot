@@ -23,6 +23,9 @@ from lerobot.common.datasets.utils import dataset_to_policy_features
 from lerobot.common.envs.configs import EnvConfig
 from lerobot.common.envs.utils import env_to_policy_features
 from lerobot.common.policies.act.configuration_act import ACTConfig
+from cilab_unitree_lerobot.lerobot.lerobot.common.policies.act.configuration_act_state_hist import (  # noqa: F401
+    ACTStateHistConfig,  # importing registers policy type "act_state_hist"
+)
 from lerobot.common.policies.diffusion.configuration_diffusion import DiffusionConfig
 from lerobot.common.policies.pi0.configuration_pi0 import PI0Config
 from cilab_unitree_lerobot.lerobot.lerobot.common.policies.mlp.configuration_mlp import MLPConfig
@@ -43,7 +46,7 @@ def get_policy_class(name: str) -> PreTrainedPolicy:
         from lerobot.common.policies.diffusion.modeling_diffusion import DiffusionPolicy
 
         return DiffusionPolicy
-    elif name == "act":
+    elif name in ("act", "act_state_hist"):
         from cilab_unitree_lerobot.lerobot.lerobot.common.policies.act.modeling_act import ACTPolicy
 
         return ACTPolicy
@@ -70,6 +73,8 @@ def make_policy_config(policy_type: str, **kwargs) -> PreTrainedConfig:
         return DiffusionConfig(**kwargs)
     elif policy_type == "act":
         return ACTConfig(**kwargs)
+    elif policy_type == "act_state_hist":
+        return ACTStateHistConfig(**kwargs)
     elif policy_type == "vqbet":
         return VQBeTConfig(**kwargs)
     elif policy_type == "pi0":

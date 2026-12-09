@@ -112,6 +112,22 @@ class ACTPolicy(PreTrainedPolicy):
             self.temporal_ensembler.reset()
         else:
             self._action_queue = deque([], maxlen=self.config.n_action_steps)
+        self._state_history = deque([], maxlen=getattr(self.config, "n_state_history", 0) + 1)
+
+    def _with_state_history(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+        """Inference only (act_state_hist): turn the current (B, D) state into (B, n_state_history+1, D),
+        oldest first, as the training dataset gives it. Must be called once per control step. At the first
+        step after reset() the current state is repeated, matching the dataset, which clamps frames before the
+        episode start to its first frame."""
+        key = "observation.state"
+        if getattr(self.config, "n_state_history", 0) == 0 or key not in batch or batch[key].ndim != 2:
+            return batch
+        state = batch[key]
+        if not self._state_history:
+            self._state_history.extend([state] * self._state_history.maxlen)
+        else:
+            self._state_history.append(state)
+        return {**batch, key: torch.stack(list(self._state_history), dim=1)}
 
     @torch.no_grad
     def select_action(self, batch: dict[str, Tensor]) -> Tensor:
@@ -123,6 +139,7 @@ class ACTPolicy(PreTrainedPolicy):
         """
         self.eval()
 
+        batch = self._with_state_history(batch)
         batch = self.normalize_inputs(batch)
         if self.config.image_features:
             batch = dict(batch)  # shallow copy so that adding a key doesn't modify the original
@@ -371,8 +388,10 @@ class ACT(nn.Module):
         # Transformer encoder input projections. The tokens will be structured like
         # [latent, (robot_state), (env_state), (image_feature_map_pixels)].
         if self.config.robot_state_feature:
+            # act_state_hist: the past n_state_history state frames are concatenated into this one token.
+            n_state_frames = getattr(config, "n_state_history", 0) + 1
             self.encoder_robot_state_input_proj = nn.Linear(
-                self.config.robot_state_feature.shape[0], config.dim_model
+                self.config.robot_state_feature.shape[0] * n_state_frames, config.dim_model
             )
         if self.config.env_state_feature:
             self.encoder_env_state_input_proj = nn.Linear(
@@ -432,6 +451,23 @@ class ACT(nn.Module):
             assert "action" in batch, (
                 "actions must be provided when using the variational objective in training mode."
             )
+
+        # act_state_hist: observation.state is (B, n_state_history+1, D), oldest first. The encoder gets all
+        # frames flattened into one token; everything else (VAE encoder) uses the current frame.
+        n_state_history = getattr(self.config, "n_state_history", 0)
+        state_tokens_in = None
+        if self.config.robot_state_feature:
+            state = batch["observation.state"]
+            if n_state_history > 0:
+                assert state.ndim == 3 and state.shape[1] == n_state_history + 1, (
+                    f"observation.state must be (B, {n_state_history + 1}, D) for n_state_history="
+                    f"{n_state_history}; got {tuple(state.shape)}. At inference use select_action, which "
+                    "keeps the history."
+                )
+                state_tokens_in = state.flatten(1)
+                batch = {**batch, "observation.state": state[:, -1]}
+            else:
+                state_tokens_in = state
 
         if "observation.images" in batch:
             batch_size = batch["observation.images"][0].shape[0]
@@ -496,7 +532,7 @@ class ACT(nn.Module):
         # 1) Build 1D tokens (latent, robot_state, env_state)
         tokens_1d = [self.encoder_latent_input_proj(latent_sample)]
         if self.config.robot_state_feature:
-            tokens_1d.append(self.encoder_robot_state_input_proj(batch["observation.state"]))
+            tokens_1d.append(self.encoder_robot_state_input_proj(state_tokens_in))
         if self.config.env_state_feature:
             tokens_1d.append(
                 self.encoder_env_state_input_proj(batch["observation.environment_state"])

@@ -40,6 +40,7 @@ import torch
 from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from lerobot.common.policies.act.configuration_act import ACTConfig
 from lerobot.configs.policies import PreTrainedConfig
+from cilab_unitree_lerobot.lerobot.lerobot.common.policies.act.configuration_act_state_hist import ACTStateHistConfig
 from cilab_unitree_lerobot.lerobot.lerobot.common.policies.factory import make_policy
 from unitree_lerobot.utils.constants import CUSTOM_TACTILE_PATCHES
 
@@ -289,7 +290,11 @@ def load_policy(path, repo_id, root, exclude, n_action_steps, te_coeff, device):
     try:
         cfg = PreTrainedConfig.from_pretrained(path)
     except Exception:  # pod-saved config.json has no 'type'
-        cfg = ACTConfig.from_pretrained(path)
+        with open(os.path.join(path, "config.json")) as f:
+            has_state_hist = "n_state_history" in json.load(f)
+        cfg = (ACTStateHistConfig if has_state_hist else ACTConfig).from_pretrained(path)
+    if getattr(cfg, "n_state_history", 0):
+        print(f"  state history: {cfg.n_state_history} past frames; needs --frequency = dataset fps")
     cfg.pretrained_path, cfg.device = path, device
     if te_coeff is not None:
         cfg.temporal_ensemble_coeff, cfg.n_action_steps = te_coeff, 1

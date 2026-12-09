@@ -11,7 +11,7 @@ from torch.optim import Optimizer
 
 from lerobot.common.datasets.factory import make_dataset
 from cilab_unitree_lerobot.lerobot.lerobot.common.datasets.sampler import EpisodeAwareSampler
-from lerobot.common.datasets.utils import cycle
+from lerobot.common.datasets.utils import check_delta_timestamps, cycle, get_delta_indices
 from lerobot.common.envs.factory import make_env
 from lerobot.common.optim.factory import make_optimizer_and_scheduler
 from cilab_unitree_lerobot.lerobot.lerobot.common.policies.factory import make_policy
@@ -71,6 +71,18 @@ def evaluate_on_val(
     return val_loss_meter.avg
 
 
+def add_state_history(dataset, state_delta_indices: list[int]) -> None:
+    """Load observation.state at the given frame offsets (e.g. [-2, -1, 0]) for act_state_hist; other keys keep
+    their delta_timestamps. Frames before the episode start are clamped to its first frame."""
+    key = "observation.state"
+    delta_timestamps = dict(dataset.delta_timestamps or {})
+    delta_timestamps[key] = [i / dataset.fps for i in state_delta_indices]
+    check_delta_timestamps(delta_timestamps, dataset.fps, dataset.tolerance_s)
+    dataset.delta_timestamps = delta_timestamps
+    dataset.delta_indices = get_delta_indices(delta_timestamps, dataset.fps)
+    logging.info(f"State history: {key} frame offsets {state_delta_indices}")
+
+
 @parser.wrap()
 def train(cfg: TrainPipelineConfig):
     cfg.validate()
@@ -92,6 +104,8 @@ def train(cfg: TrainPipelineConfig):
 
     logging.info("Creating dataset")
     dataset = make_dataset(cfg)
+    if getattr(cfg.policy, "n_state_history", 0) > 0:
+        add_state_history(dataset, cfg.policy.state_delta_indices)
 
     # Split dataset by episodes
     val_ratio = 0.3
