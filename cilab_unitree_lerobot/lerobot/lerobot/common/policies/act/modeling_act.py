@@ -393,6 +393,12 @@ class ACT(nn.Module):
             self.encoder_robot_state_input_proj = nn.Linear(
                 self.config.robot_state_feature.shape[0] * n_state_frames, config.dim_model
             )
+            if getattr(config, "state_history_repr", "concat") == "diff":
+                # Statistics of the normalized state's frame-to-frame difference; set from the dataset by the
+                # training script (set_state_diff_stats). inf = not set yet.
+                state_dim = self.config.robot_state_feature.shape[0]
+                self.register_buffer("state_diff_mean", torch.zeros(state_dim))
+                self.register_buffer("state_diff_std", torch.full((state_dim,), float("inf")))
         if self.config.env_state_feature:
             self.encoder_env_state_input_proj = nn.Linear(
                 self.config.env_state_feature.shape[0], config.dim_model
@@ -421,6 +427,12 @@ class ACT(nn.Module):
         self.action_head = nn.Linear(config.dim_model, self.config.action_feature.shape[0])
 
         self._reset_parameters()
+
+    @torch.no_grad()
+    def set_state_diff_stats(self, mean: Tensor, std: Tensor) -> None:
+        """act_state_hist "diff": statistics of the *normalized* state's frame-to-frame difference."""
+        self.state_diff_mean.copy_(mean)
+        self.state_diff_std.copy_(std.clamp_min(1e-6))
 
     def _reset_parameters(self):
         """Xavier-uniform initialization of the transformer parameters as in the original code."""
@@ -464,7 +476,15 @@ class ACT(nn.Module):
                     f"{n_state_history}; got {tuple(state.shape)}. At inference use select_action, which "
                     "keeps the history."
                 )
-                state_tokens_in = state.flatten(1)
+                if getattr(self.config, "state_history_repr", "concat") == "diff":
+                    assert not torch.isinf(self.state_diff_std).any(), (
+                        "state_diff_std is not set: call set_state_diff_stats before training (scripts/run.py does)."
+                    )
+                    diffs = (state[:, 1:] - state[:, :-1] - self.state_diff_mean) / self.state_diff_std
+                    # [s_t, d_t, d_t-1, ...] with d_t = s_t - s_t-1 (newest first)
+                    state_tokens_in = torch.cat([state[:, -1], diffs.flip(1).flatten(1)], dim=1)
+                else:
+                    state_tokens_in = state.flatten(1)
                 batch = {**batch, "observation.state": state[:, -1]}
             else:
                 state_tokens_in = state

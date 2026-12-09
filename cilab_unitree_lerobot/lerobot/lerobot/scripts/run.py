@@ -83,6 +83,20 @@ def add_state_history(dataset, state_delta_indices: list[int]) -> None:
     logging.info(f"State history: {key} frame offsets {state_delta_indices}")
 
 
+def compute_state_diff_stats(dataset, policy) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mean/std of the normalized observation.state's frame-to-frame difference within episodes (all
+    episodes, like the dataset stats used for normalization)."""
+    hf = dataset.hf_dataset.with_format("torch", columns=["observation.state", "episode_index"])
+    state = torch.stack(list(hf["observation.state"])).float()
+    ep = torch.stack(list(hf["episode_index"])).long().reshape(-1)
+    state = policy.normalize_inputs({"observation.state": state.to(get_device_from_parameters(policy))})[
+        "observation.state"
+    ].cpu()
+    same_ep = ep[1:] == ep[:-1]
+    diffs = (state[1:] - state[:-1])[same_ep]
+    return diffs.mean(0), diffs.std(0)
+
+
 @parser.wrap()
 def train(cfg: TrainPipelineConfig):
     cfg.validate()
@@ -129,6 +143,10 @@ def train(cfg: TrainPipelineConfig):
         for p in policy.model.backbone.parameters():
             p.requires_grad_(False)
         logging.info("Froze camera backbone (model.backbone); it is excluded from the optimizer.")
+    if getattr(cfg.policy, "state_history_repr", "concat") == "diff" and not (cfg.resume or cfg.policy.pretrained_path):
+        diff_mean, diff_std = compute_state_diff_stats(dataset, policy)
+        policy.model.set_state_diff_stats(diff_mean, diff_std)
+        logging.info(f"State diff stats set: std range [{diff_std.min():.3g}, {diff_std.max():.3g}]")
 
     logging.info("Creating optimizer and scheduler")
     optimizer, lr_scheduler = make_optimizer_and_scheduler(cfg, policy)
