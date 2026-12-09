@@ -75,6 +75,8 @@ def main():
     ap.add_argument("--plot-episode", type=int, default=None, help="episode to plot (default: first)")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--n-action-steps", type=int, default=None,
+                    help="override n_action_steps (e.g. 1 = re-plan every frame); default: as trained (open-loop chunk)")
     args = ap.parse_args()
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -90,6 +92,8 @@ def main():
     except Exception:  # config.json saved without a 'type' key (pod runs)
         cfg = ACTConfig.from_pretrained(args.policy_path)
     cfg.pretrained_path = args.policy_path
+    if args.n_action_steps:
+        cfg.n_action_steps = args.n_action_steps
     cfg.device = args.device
     policy = make_policy(cfg, ds_meta=dataset.meta, exclude_features=args.exclude)
     policy.eval()
