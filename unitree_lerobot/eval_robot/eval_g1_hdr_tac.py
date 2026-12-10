@@ -1,5 +1,6 @@
 """
-Real-robot deployment of the HDR_TAC ACT policies (CILAB ACT, old lerobot API) on G1 (29 DoF) + Inspire hands.
+Real-robot deployment of the HDR_TAC policies (CILAB ACT / act_state_hist / Diffusion, old lerobot API) on G1 (29 DoF)
++ Inspire hands.
 
 Observations are built exactly like convert_hdr_tac_to_lerobot.py built the training data:
   observation.state                 26 = left arm 7, right arm 7, left hand 6, right hand 6 (hands 0-1, 1 = open)
@@ -15,6 +16,14 @@ Modes
   --dry-run             reads the real robot state, cameras and tactile board and runs the policy, but sends NO
                         commands. Prints how far each predicted action is from the current state.
   (default)             real control. Asks for 's' before moving. Ctrl+C stops and holds the current pose.
+
+Policy options
+  ACT:       --act-z zero (default, z = 0 as in training eval) | prior (z ~ N(0, I) per predicted chunk) | fixed (one
+             z ~ N(0, I) for the whole run). prior/fixed only make sense for models whose latent is alive (e.g. the
+             kl_weight 0.1 run; with kl_weight 10 the KL collapsed and z does nothing). --z-scale scales the sample.
+  Diffusion: --num-inference-steps (default 10) with --noise-scheduler DDIM (default): the training DDPM schedule with
+             100 denoising steps is too slow for 30 Hz. n_action_steps defaults to the checkpoint's (8).
+  Both act_state_hist and diffusion stack consecutive calls as their observation history: keep --frequency 30.
 
 Safety: the robot first moves slowly (--init-seconds) to the start pose; every commanded arm target is clipped to the
 joint range seen in the training data (+ --joint-margin) and to --max-arm-step rad per control step from the previous
@@ -39,6 +48,7 @@ import torch
 
 from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from lerobot.common.policies.act.configuration_act import ACTConfig
+from lerobot.common.policies.diffusion.configuration_diffusion import DiffusionConfig
 from lerobot.configs.policies import PreTrainedConfig
 from cilab_unitree_lerobot.lerobot.lerobot.common.policies.act.configuration_act_state_hist import ACTStateHistConfig
 from cilab_unitree_lerobot.lerobot.lerobot.common.policies.factory import make_policy
@@ -285,32 +295,90 @@ class Robot:
 
 
 # ----------------------------------------------------------------------------------------------- helpers
-def load_policy(path, repo_id, root, exclude, n_action_steps, te_coeff, device):
+def load_policy(path, repo_id, root, exclude, n_action_steps, te_coeff, device,
+                noise_scheduler="DDIM", num_inference_steps=10):
     meta = LeRobotDatasetMetadata(repo_id, root=root)
     try:
         cfg = PreTrainedConfig.from_pretrained(path)
     except Exception:  # pod-saved config.json has no 'type'
         with open(os.path.join(path, "config.json")) as f:
-            has_state_hist = "n_state_history" in json.load(f)
-        cfg = (ACTStateHistConfig if has_state_hist else ACTConfig).from_pretrained(path)
+            keys = json.load(f)
+        if "noise_scheduler_type" in keys:
+            cls = DiffusionConfig
+        else:
+            cls = ACTStateHistConfig if "n_state_history" in keys else ACTConfig
+        cfg = cls.from_pretrained(path)
+    is_diffusion = isinstance(cfg, DiffusionConfig)
     if getattr(cfg, "n_state_history", 0):
         print(f"  state history: {cfg.n_state_history} past frames; needs --frequency = dataset fps")
     cfg.pretrained_path, cfg.device = path, device
-    if te_coeff is not None:
+    if is_diffusion:
+        if te_coeff is not None:
+            raise SystemExit("--temporal-ensemble-coeff is ACT only")
+        if n_action_steps:
+            limit = cfg.horizon - cfg.n_obs_steps + 1
+            if n_action_steps > limit:
+                raise SystemExit(f"diffusion: --n-action-steps must be <= horizon - n_obs_steps + 1 = {limit}")
+            cfg.n_action_steps = n_action_steps
+        # same betas as training; DDIM can skip steps, DDPM needs all num_train_timesteps for good samples
+        cfg.noise_scheduler_type, cfg.num_inference_steps = noise_scheduler, num_inference_steps
+        print(f"  diffusion: n_obs_steps={cfg.n_obs_steps} horizon={cfg.horizon} "
+              f"scheduler={noise_scheduler} x{num_inference_steps} (trained: DDPM x{cfg.num_train_timesteps})")
+    elif te_coeff is not None:
         cfg.temporal_ensemble_coeff, cfg.n_action_steps = te_coeff, 1
-    elif n_action_steps:
-        cfg.n_action_steps = n_action_steps
+    else:
+        cfg.n_action_steps = n_action_steps or 10
     policy = make_policy(cfg, ds_meta=meta, exclude_features=exclude)
     policy.eval()
     return policy, meta
 
 
-def resolve_policy_path(p):
+def set_act_latent(policy, mode, scale=1.0, seed=None):
+    """ACT inference uses z = 0. 'prior' replaces it with z ~ N(0, scale^2 I), a new sample for every predicted chunk;
+    'fixed' draws one z for the whole run. Done with a forward-pre-hook on encoder_latent_input_proj (the only consumer
+    of z), so the model code is untouched. Returns the hook handle (None for 'zero')."""
+    if mode == "zero":
+        return None
+    model = getattr(policy, "model", None)
+    if model is None or not hasattr(model, "encoder_latent_input_proj"):
+        raise SystemExit("--act-z is for ACT policies only")
+    if not policy.config.use_vae:
+        raise SystemExit("--act-z: this ACT was trained without the VAE (use_vae=False), there is no z")
+    gen = torch.Generator(device="cpu")
+    if seed is not None:
+        gen.manual_seed(seed)
+    else:
+        gen.seed()
+    dim = policy.config.latent_dim
+    fixed = torch.randn(1, dim, generator=gen) * scale
+
+    def hook(module, args):
+        (z,) = args
+        if mode == "fixed":
+            new = fixed.expand(z.shape[0], -1)
+        else:
+            new = torch.randn(z.shape[0], dim, generator=gen) * scale
+        return (new.to(device=z.device, dtype=z.dtype),)
+
+    print(f"  ACT latent: z ~ N(0, {scale}^2 I), {'one sample for the run' if mode == 'fixed' else 'new sample per chunk'}"
+          f"{'' if seed is None else f', seed {seed}'}")
+    return model.encoder_latent_input_proj.register_forward_pre_hook(hook)
+
+
+def resolve_policy_path(p, step="last"):
+    """Local pretrained_model dir, or HF repo of a training run -> checkpoints/<step>/pretrained_model
+    ('last' = the highest step in the repo; runs differ: ACT 100000, diffusion 60000)."""
     if os.path.isdir(p):
         return p
-    from huggingface_hub import snapshot_download  # HF repo of a training run -> its 100K checkpoint
+    from huggingface_hub import HfApi, snapshot_download
 
-    sub = "checkpoints/100000/pretrained_model"
+    if step == "last":
+        steps = {f.split("/")[1] for f in HfApi().list_repo_files(p)
+                 if f.startswith("checkpoints/") and f.endswith("/pretrained_model/config.json")}
+        if not steps:
+            raise SystemExit(f"no checkpoints/<step>/pretrained_model in {p}")
+        step = max(steps, key=int)
+    sub = f"checkpoints/{int(step):06d}/pretrained_model"
     local = snapshot_download(p, allow_patterns=[f"{sub}/*"])
     return os.path.join(local, sub)
 
@@ -477,17 +545,25 @@ def run_robot(policy, meta, args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--policy-path", required=True, help="pretrained_model dir, or HF repo of the run (uses 100K ckpt)")
+    ap.add_argument("--policy-path", required=True, help="pretrained_model dir, or HF repo of the run")
+    ap.add_argument("--checkpoint-step", default="last", help="checkpoint of an HF run repo: last | <step, e.g. 60000>")
     ap.add_argument("--repo-id", required=True, help="eunjuri/hdr_tac_dataset_image (or _state for tactile_state)")
     ap.add_argument("--root", default=None, help="local copy of that dataset (optional; only meta + parquet used)")
     ap.add_argument("--exclude", nargs="*", default=None,
                     help="default: inferred from the checkpoint (inputs not in its config are dropped)")
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--n-action-steps", type=int, default=10,
-                    help="actions executed per predicted chunk (trained chunk: 100). Replay MAE (arm): 100 -> 0.119, "
-                         "10 -> 0.082, 1 -> 0.075; 10 keeps motion smooth while re-planning 3x per second")
+    ap.add_argument("--n-action-steps", type=int, default=None,
+                    help="actions executed per predicted chunk. ACT default 10 (trained chunk: 100; replay MAE (arm): "
+                         "100 -> 0.119, 10 -> 0.082, 1 -> 0.075). Diffusion default: the checkpoint's (8)")
     ap.add_argument("--temporal-ensemble-coeff", type=float, default=None,
                     help="ACT temporal ensembling (e.g. 0.01); implies n_action_steps=1 (replay MAE was worse: 0.115)")
+    ap.add_argument("--act-z", default="zero", choices=["zero", "prior", "fixed"],
+                    help="ACT latent at inference: zero | prior (z~N(0,I) per chunk) | fixed (one sample per run)")
+    ap.add_argument("--z-scale", type=float, default=1.0, help="std of the sampled z (--act-z prior/fixed)")
+    ap.add_argument("--z-seed", type=int, default=None, help="seed of the sampled z (default: random)")
+    ap.add_argument("--noise-scheduler", default="DDIM", choices=["DDIM", "DDPM"], help="diffusion sampler at inference")
+    ap.add_argument("--num-inference-steps", type=int, default=10,
+                    help="diffusion denoising steps (DDPM needs the trained 100)")
     ap.add_argument("--frequency", type=int, default=30, help="control rate, Hz (data was recorded at 30)")
     ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (0 = until Ctrl+C)")
     ap.add_argument("--replay-raw", default=None, help="recorded HDR_TAC episode dir: offline check, no robot")
@@ -509,16 +585,18 @@ def main():
     ap.add_argument("--log-dir", default="outputs/deploy_logs")
     args = ap.parse_args()
 
-    path = resolve_policy_path(args.policy_path)
+    path = resolve_policy_path(args.policy_path, args.checkpoint_step)
     exclude = args.exclude
     if exclude is None:  # drop every dataset input the checkpoint was not trained with
         trained = set(json.load(open(os.path.join(path, "config.json")))["input_features"])
         feats = LeRobotDatasetMetadata(args.repo_id, root=args.root).features
         exclude = [k for k in feats if k.startswith("observation.") and k not in trained]
     policy, meta = load_policy(path, args.repo_id, args.root, exclude, args.n_action_steps,
-                               args.temporal_ensemble_coeff, args.device)
-    print(f"policy: {path}\n  n_action_steps={policy.config.n_action_steps} "
-          f"temporal_ensemble_coeff={policy.config.temporal_ensemble_coeff}")
+                               args.temporal_ensemble_coeff, args.device,
+                               args.noise_scheduler, args.num_inference_steps)
+    set_act_latent(policy, args.act_z, args.z_scale, args.z_seed)
+    print(f"policy: {path}\n  type={policy.name} n_action_steps={policy.config.n_action_steps} "
+          f"temporal_ensemble_coeff={getattr(policy.config, 'temporal_ensemble_coeff', None)}")
     if args.replay_raw:
         replay_raw(policy, args)
     else:
